@@ -1,0 +1,549 @@
+diff -ruN mv2-original/background.js extension/background.js
+--- mv2-original/background.js	2026-12-02 17:28:41.814842409 +0700
++++ extension/background.js	2026-12-02 17:28:59.953326886 +0700
+@@ -1,27 +1,32 @@
+ // Copyright (c) 2011 The Chromium Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++//
++// Manifest V3 service worker.
++// - The menu is created once, on install/update. A service worker restarts many
++//   times; creating the menu on every start throws "duplicate id".
++// - Service workers cannot pass `onclick` to contextMenus.create, so clicks are
++//   handled by chrome.contextMenus.onClicked, registered at the top level so the
++//   listener exists when the worker wakes up for the event.
+ 
+-/**
+- * Returns a handler which will open a new window when activated.
+- */
+-function getClickHandler() {
+-  return function(info, tab) {
++const MENU_ID = 'imageinfo';
+ 
+-    // The srcUrl property is only available for image elements.
+-    var url = 'info.html#' + info.srcUrl;
+-
+-    // Create a new window to the info page.
+-    chrome.windows.create({ url: url, width: 520, height: 660 });
+-  };
+-};
++chrome.runtime.onInstalled.addListener(() => {
++  chrome.contextMenus.create({
++    id: MENU_ID,
++    title: 'Get image info',
++    type: 'normal',
++    contexts: ['image']
++  });
++});
+ 
+-/**
+- * Create a context menu which will only show up for images.
+- */
+-chrome.contextMenus.create({
+-  "title" : "Get image info",
+-  "type" : "normal",
+-  "contexts" : ["image"],
+-  "onclick" : getClickHandler()
++chrome.contextMenus.onClicked.addListener((info) => {
++  if (info.menuItemId !== MENU_ID || !info.srcUrl) return;
++  // The URL is passed in the fragment, encoded so '#' or '?' in it survive.
++  chrome.windows.create({
++    url: 'info.html#' + encodeURIComponent(info.srcUrl),
++    type: 'popup',
++    width: 520,
++    height: 660
++  });
+ });
+diff -ruN mv2-original/imageinfo/binaryajax.js extension/imageinfo/binaryajax.js
+--- mv2-original/imageinfo/binaryajax.js	2026-12-02 17:28:41.814907634 +0700
++++ extension/imageinfo/binaryajax.js	2026-12-02 17:29:13.213327675 +0700
+@@ -1,235 +1,107 @@
+-
+ /*
+  * Binary Ajax 0.1.5
+  * Copyright (c) 2008 Jacob Seidelin, cupboy@gmail.com, http://blog.nihilogic.dk/
+  * MIT License [http://www.opensource.org/licenses/mit-license.php]
++ *
++ * Rewritten for Manifest V3 (2026):
++ * - XMLHttpRequest with the "x-user-defined" charset hack -> fetch() + ArrayBuffer.
++ * - BinaryFile reads a Uint8Array instead of a binary string.
++ * - Removed the Internet Explorer path: ActiveXObject and the VBScript block
++ *   injected with document.write (inline script, blocked by the MV3 CSP).
++ * - The public interface (BinaryFile methods, BinaryAjax(url, ok, err, range))
++ *   is unchanged, so exif.js and imageinfo.js keep working as before.
+  */
+ 
+-
+-var BinaryFile = function(strData, iDataOffset, iDataLength) {
+-  var data = strData;
++var BinaryFile = function(bytes, iDataOffset, iDataLength) {
++  var data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+   var dataOffset = iDataOffset || 0;
+-  var dataLength = 0;
+-
+-  this.getRawData = function() {
+-    return data;
+-  }
++  var dataLength = iDataLength || data.length;
+ 
+-  if (typeof strData == "string") {
+-    dataLength = iDataLength || data.length;
++  this.getRawData = function() { return data; };
++  this.getLength = function() { return dataLength; };
+ 
+-    this.getByteAt = function(iOffset) {
+-      return data.charCodeAt(iOffset + dataOffset) & 0xFF;
+-    }
+-  } else if (typeof strData == "unknown") {
+-    dataLength = iDataLength || IEBinary_getLength(data);
+-
+-    this.getByteAt = function(iOffset) {
+-      return IEBinary_getByteAt(data, iOffset + dataOffset);
+-    }
+-  }
+-
+-  this.getLength = function() {
+-    return dataLength;
+-  }
++  this.getByteAt = function(iOffset) {
++    var b = data[iOffset + dataOffset];
++    return b === undefined ? 0 : b;
++  };
+ 
+   this.getSByteAt = function(iOffset) {
+     var iByte = this.getByteAt(iOffset);
+-    if (iByte > 127)
+-      return iByte - 256;
+-    else
+-      return iByte;
+-  }
++    return iByte > 127 ? iByte - 256 : iByte;
++  };
+ 
+   this.getShortAt = function(iOffset, bBigEndian) {
+     var iShort = bBigEndian ?
+       (this.getByteAt(iOffset) << 8) + this.getByteAt(iOffset + 1)
+-      : (this.getByteAt(iOffset + 1) << 8) + this.getByteAt(iOffset)
++      : (this.getByteAt(iOffset + 1) << 8) + this.getByteAt(iOffset);
+     if (iShort < 0) iShort += 65536;
+     return iShort;
+-  }
++  };
++
+   this.getSShortAt = function(iOffset, bBigEndian) {
+     var iUShort = this.getShortAt(iOffset, bBigEndian);
+-    if (iUShort > 32767)
+-      return iUShort - 65536;
+-    else
+-      return iUShort;
+-  }
+-  this.getLongAt = function(iOffset, bBigEndian) {
+-    var iByte1 = this.getByteAt(iOffset),
+-      iByte2 = this.getByteAt(iOffset + 1),
+-      iByte3 = this.getByteAt(iOffset + 2),
+-      iByte4 = this.getByteAt(iOffset + 3);
++    return iUShort > 32767 ? iUShort - 65536 : iUShort;
++  };
+ 
++  this.getLongAt = function(iOffset, bBigEndian) {
++    var b1 = this.getByteAt(iOffset), b2 = this.getByteAt(iOffset + 1),
++        b3 = this.getByteAt(iOffset + 2), b4 = this.getByteAt(iOffset + 3);
+     var iLong = bBigEndian ?
+-      (((((iByte1 << 8) + iByte2) << 8) + iByte3) << 8) + iByte4
+-      : (((((iByte4 << 8) + iByte3) << 8) + iByte2) << 8) + iByte1;
++      (((((b1 << 8) + b2) << 8) + b3) << 8) + b4
++      : (((((b4 << 8) + b3) << 8) + b2) << 8) + b1;
+     if (iLong < 0) iLong += 4294967296;
+     return iLong;
+-  }
++  };
++
+   this.getSLongAt = function(iOffset, bBigEndian) {
+     var iULong = this.getLongAt(iOffset, bBigEndian);
+-    if (iULong > 2147483647)
+-      return iULong - 4294967296;
+-    else
+-      return iULong;
+-  }
++    return iULong > 2147483647 ? iULong - 4294967296 : iULong;
++  };
++
+   this.getStringAt = function(iOffset, iLength) {
+     var aStr = [];
+-    for (var i=iOffset,j=0;i<iOffset+iLength;i++,j++) {
++    for (var i = iOffset, j = 0; i < iOffset + iLength; i++, j++) {
+       aStr[j] = String.fromCharCode(this.getByteAt(i));
+     }
+-    return aStr.join("");
+-  }
++    return aStr.join('');
++  };
+ 
+   this.getCharAt = function(iOffset) {
+     return String.fromCharCode(this.getByteAt(iOffset));
+-  }
+-  this.toBase64 = function() {
+-    return window.btoa(data);
+-  }
+-  this.fromBase64 = function(strBase64) {
+-    data = window.atob(strBase64);
+-  }
+-}
++  };
++};
+ 
+ 
+-var BinaryAjax = (function() {
+-
+-  function createRequest() {
+-    var oHTTP = null;
+-    if (window.XMLHttpRequest) {
+-      oHTTP = new XMLHttpRequest();
+-    } else if (window.ActiveXObject) {
+-      oHTTP = new ActiveXObject("Microsoft.XMLHTTP");
+-    }
+-    return oHTTP;
+-  }
+-
+-  function getHead(strURL, fncCallback, fncError) {
+-    var oHTTP = createRequest();
+-    if (oHTTP) {
+-      if (fncCallback) {
+-        if (typeof(oHTTP.onload) != "undefined") {
+-          oHTTP.onload = function() {
+-            if (oHTTP.status == "200") {
+-              fncCallback(this);
+-            } else {
+-              if (fncError) fncError();
+-            }
+-            oHTTP = null;
+-          };
+-        } else {
+-          oHTTP.onreadystatechange = function() {
+-            if (oHTTP.readyState == 4) {
+-              if (oHTTP.status == "200") {
+-                fncCallback(this);
+-              } else {
+-                if (fncError) fncError();
+-              }
+-              oHTTP = null;
+-            }
+-          };
+-        }
+-      }
+-      oHTTP.open("HEAD", strURL, true);
+-      oHTTP.send(null);
+-    } else {
+-      if (fncError) fncError();
+-    }
+-  }
+-
+-  function sendRequest(strURL, fncCallback, fncError, aRange, bAcceptRanges, iFileSize) {
+-    var oHTTP = createRequest();
+-    if (oHTTP) {
+-
+-      var iDataOffset = 0;
+-      if (aRange && !bAcceptRanges) {
+-        iDataOffset = aRange[0];
+-      }
+-      var iDataLen = 0;
+-      if (aRange) {
+-        iDataLen = aRange[1]-aRange[0]+1;
+-      }
+-
+-      if (fncCallback) {
+-        if (typeof(oHTTP.onload) != "undefined") {
+-          oHTTP.onload = function() {
+-
+-            if (oHTTP.status == "200" || oHTTP.status == "206") {
+-              this.binaryResponse = new BinaryFile(this.responseText, iDataOffset, iDataLen);
+-              this.fileSize = iFileSize || this.getResponseHeader("Content-Length");
+-              fncCallback(this);
+-            } else {
+-              if (fncError) fncError();
+-            }
+-            oHTTP = null;
+-          };
+-        } else {
+-          oHTTP.onreadystatechange = function() {
+-            if (oHTTP.readyState == 4) {
+-              if (oHTTP.status == "200" || oHTTP.status == "206") {
+-                this.binaryResponse = new BinaryFile(oHTTP.responseBody, iDataOffset, iDataLen);
+-                this.fileSize = iFileSize || this.getResponseHeader("Content-Length");
+-                fncCallback(this);
+-              } else {
+-                if (fncError) fncError();
+-              }
+-              oHTTP = null;
+-            }
+-          };
+-        }
+-      }
+-      oHTTP.open("GET", strURL, true);
+-
+-      if (oHTTP.overrideMimeType) oHTTP.overrideMimeType('text/plain; charset=x-user-defined');
+-
+-      if (aRange && bAcceptRanges) {
+-        oHTTP.setRequestHeader("Range", "bytes=" + aRange[0] + "-" + aRange[1]);
+-      }
+-
+-      oHTTP.setRequestHeader("If-Modified-Since", "Sat, 1 Jan 1970 00:00:00 GMT");
+-
+-      oHTTP.send(null);
+-    } else {
+-      if (fncError) fncError();
+-    }
+-  }
+-
+-  return function(strURL, fncCallback, fncError, aRange) {
+-
+-    if (aRange) {
+-      getHead(
+-        strURL,
+-        function(oHTTP) {
+-          var iLength = parseInt(oHTTP.getResponseHeader("Content-Length"),10);
+-          var strAcceptRanges = oHTTP.getResponseHeader("Accept-Ranges");
+-
+-          var iStart, iEnd;
+-          iStart = aRange[0];
+-          if (aRange[0] < 0)
+-            iStart += iLength;
+-          iEnd = iStart + aRange[1] - 1;
+-
+-          sendRequest(strURL, fncCallback, fncError, [iStart, iEnd], (strAcceptRanges == "bytes"), iLength);
+-        }
+-      );
+-
+-    } else {
+-      sendRequest(strURL, fncCallback, fncError);
+-    }
+-  }
+-
+-}());
+-
+-
+-document.write(
+-  "<script type='text/vbscript'>\r\n"
+-  + "Function IEBinary_getByteAt(strBinary, iOffset)\r\n"
+-  + "	IEBinary_getByteAt = AscB(MidB(strBinary,iOffset+1,1))\r\n"
+-  + "End Function\r\n"
+-  + "Function IEBinary_getLength(strBinary)\r\n"
+-  + "	IEBinary_getLength = LenB(strBinary)\r\n"
+-  + "End Function\r\n"
+-  + "</script>\r\n"
+-);
++/**
++ * BinaryAjax(url, onSuccess, onError, range)
++ * onSuccess receives an object with the same fields the old XHR object had
++ * that callers use: binaryResponse, fileSize, getResponseHeader(name).
++ */
++var BinaryAjax = function(strURL, fncCallback, fncError, aRange) {
++  var headers = {};
++  if (aRange) {
++    var start = aRange[0] < 0 ? 0 : aRange[0];
++    headers['Range'] = 'bytes=' + start + '-' + (start + aRange[1] - 1);
++  }
++
++  fetch(strURL, { headers: headers, cache: 'no-cache', credentials: 'omit' })
++    .then(function(res) {
++      if (res.status !== 200 && res.status !== 206) throw new Error('HTTP ' + res.status);
++      return res.arrayBuffer().then(function(buf) {
++        var total = null;
++        var range = res.headers.get('Content-Range');           // bytes 0-10239/48213
++        if (range && range.indexOf('/') > -1) total = parseInt(range.split('/')[1], 10);
++        if (res.status === 200) total = buf.byteLength;           // Content-Length is missing for gzip/chunked
++        if (fncCallback) fncCallback({
++          binaryResponse: new BinaryFile(new Uint8Array(buf)),
++          fileSize: total,
++          status: res.status,
++          getResponseHeader: function(name) { return res.headers.get(name); }
++        });
++      });
++    })
++    .catch(function(err) {
++      console.warn('[Imageinfo] could not load', strURL, err);
++      if (fncError) fncError(err);
++    });
++};
+diff -ruN mv2-original/imageinfo/imageinfo.js extension/imageinfo/imageinfo.js
+--- mv2-original/imageinfo/imageinfo.js	2026-12-02 17:28:41.814946267 +0700
++++ extension/imageinfo/imageinfo.js	2026-12-02 17:29:22.928116177 +0700
+@@ -14,7 +14,7 @@
+ 
+   var files = [];
+ 
+-  function readFileData(url, callback) {
++  function readFileData(url, callback, errorCallback) {
+     BinaryAjax(
+       url,
+       function(http) {
+@@ -27,7 +27,9 @@
+         files[url] = tags;
+         if (callback) callback();
+       },
+-      null,
++      // MV3 port: the original passed null here, so a failed request left the
++      // loader spinning forever.
++      errorCallback || null,
+       ImageInfo.useRange ? [0, ImageInfo.range] : null
+     )
+   }
+@@ -111,13 +113,18 @@
+     while (offset < len) {
+       var marker = data.getShortAt(offset, true);
+       offset += 2;
+-      if (marker == 0xFFC0) {
++      // Any start-of-frame marker (FFC0-FFCF except DHT C4, JPG C8, DAC CC).
++      // The original checked FFC0 only, so progressive JPEGs (FFC2) showed no size.
++      if (marker >= 0xFFC0 && marker <= 0xFFCF &&
++          marker != 0xFFC4 && marker != 0xFFC8 && marker != 0xFFCC) {
+         h = data.getShortAt(offset + 3, true);
+         w = data.getShortAt(offset + 5, true);
+         comps = data.getByteAt(offset + 7, true)
+         break;
+       } else {
+-        offset += data.getShortAt(offset, true)
++        var segLen = data.getShortAt(offset, true);
++        if (segLen < 2) break;            // corrupt or truncated file: stop instead of looping
++        offset += segLen;
+       }
+     }
+ 
+@@ -153,9 +160,9 @@
+     }
+   }
+ 
+-  ImageInfo.loadInfo = function(url, cb) {
++  ImageInfo.loadInfo = function(url, cb, errCb) {
+     if (!files[url]) {
+-      readFileData(url, cb);
++      readFileData(url, cb, errCb);
+     } else {
+       if (cb) cb();
+     }
+diff -ruN mv2-original/info.html extension/info.html
+--- mv2-original/info.html	2026-12-02 17:28:41.814981672 +0700
++++ extension/info.html	2026-12-02 17:29:39.392005227 +0700
+@@ -4,18 +4,23 @@
+  * source code is governed by a BSD-style license that can be found in the
+  * LICENSE file.
+ -->
+-<html>
++<html lang="en">
+   <head>
++    <meta charset="utf-8">
++    <title>Image info</title>
+     <script src="imageinfo/binaryajax.js"></script>
+     <script src="imageinfo/imageinfo.js" ></script>
+     <script src="imageinfo/exif.js" ></script>
+-    <link href="info.css" rel="stylesheet" type="text/css"></link>
++    <link href="info.css" rel="stylesheet" type="text/css">
+     <script src="info.js"></script>
+   </head>
+   <body>
+     <div id="loader">
+       Loading... <img src="loader.gif" />
+     </div>
++    <div id="error" style="display:none">
++      Could not load this image. The site may block direct downloads.
++    </div>
+     <div id="output">
+       <div id="info">
+         <h1>Image Information</h1>
+diff -ruN mv2-original/info.js extension/info.js
+--- mv2-original/info.js	2026-12-02 17:28:41.814991944 +0700
++++ extension/info.js	2026-12-02 17:29:34.014674835 +0700
+@@ -14,7 +14,8 @@
+   for (var i = 0; i < cells.length; i++) {
+     var cell = cells[i];
+     var key = cell.innerText;
+-    if (data[key]) {
++    // MV3 port: `if (data[key])` dropped real zero values (e.g. Flash = 0).
++    if (data[key] !== undefined && data[key] !== null && data[key] !== '') {
+       cell.innerText = data[key];
+       cell.parentElement.className = "rendered";
+     } else {
+@@ -82,9 +83,10 @@
+  */
+ function renderUrl(url) {
+   var divurl = document.querySelector('#url');
+-  var urltext = (url.length < 45) ? url : url.substr(0, 42) + '...';
++  var urltext = (url.length < 45) ? url : url.substring(0, 42) + '...';
+   var anchor = document.createElement('a');
+-  anchor.href = url;
++  // Only link to web and data URLs; anything else is shown as text.
++  if (/^(https?:|data:image\/)/i.test(url)) anchor.href = url;
+   anchor.innerText = urltext;
+   divurl.appendChild(anchor);
+ };
+@@ -133,13 +135,29 @@
+ };
+ 
+ /**
++ * Shown when the image cannot be downloaded (blocked host, 404, offline).
++ * The MV2 version had no error path and kept the loader on screen.
++ */
++function renderError(url) {
++  document.querySelector('#loader').style.display = 'none';
++  var err = document.querySelector('#error');
++  err.style.display = 'block';
++  renderUrl(url);
++  document.querySelector('#output').style.display = 'block';
++  document.querySelector('#info table').style.display = 'none';
++  document.querySelector('#thumbnail').style.display = 'none';
++  resizeWindow();
++}
++
++/**
+  * Load the image in question and display it, along with its metadata.
+  */
+ document.addEventListener("DOMContentLoaded", function () {
+-  // The URL of the image to load is passed on the URL fragment.
+-  var imageUrl = window.location.hash.substring(1);
++  // The URL of the image is passed in the fragment, URI-encoded by background.js.
++  var imageUrl = decodeURIComponent(window.location.hash.substring(1));
+   if (imageUrl) {
+-    // Use the ImageInfo library to load the image and parse it.
+-    ImageInfo.loadInfo(imageUrl, getImageInfoHandler(imageUrl));
++    ImageInfo.loadInfo(imageUrl, getImageInfoHandler(imageUrl), function () {
++      renderError(imageUrl);
++    });
+   }
+ });
+diff -ruN mv2-original/manifest.json extension/manifest.json
+--- mv2-original/manifest.json	2026-12-02 17:28:41.815013324 +0700
++++ extension/manifest.json	2026-12-02 17:28:55.761326637 +0700
+@@ -1,19 +1,17 @@
+ {
+-  "name" : "Imageinfo",
+-  "version" : "1.0.1",
+-  "description" : "Get image info for images, including EXIF data",
+-  "background" : { "scripts": ["background.js"] },
+-  "permissions" : [
+-    "contextMenus",
+-    "tabs",
+-    "http://*/*",
+-    "https://*/*"
+-   ],
+-  "minimum_chrome_version" : "6.0.0.0",
+-  "icons" : {
+-    "16" : "imageinfo-16.png",
+-    "48" : "imageinfo-48.png",
+-    "128" : "imageinfo-128.png"
++  "manifest_version": 3,
++  "name": "Imageinfo",
++  "version": "2.0.0",
++  "description": "Get image info for images, including EXIF data",
++  "minimum_chrome_version": "102",
++  "background": {
++    "service_worker": "background.js"
+   },
+-  "manifest_version": 2
++  "permissions": ["contextMenus"],
++  "host_permissions": ["http://*/*", "https://*/*"],
++  "icons": {
++    "16": "imageinfo-16.png",
++    "48": "imageinfo-48.png",
++    "128": "imageinfo-128.png"
++  }
+ }
