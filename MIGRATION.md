@@ -4,7 +4,7 @@
 
 **Why it had to change:** Manifest V2 is deprecated in Chrome, and the Chrome Web Store no longer accepts MV2 extensions ([Chrome docs](https://developer.chrome.com/docs/extensions/mv2/devguide)), so an MV2 extension cannot be published or updated.
 
-**Result:** the same features on Manifest V3, plus three bugs from the original fixed. Tested in Chrome for Testing 158.
+**Result:** the same features on Manifest V3, plus five bugs from the original fixed. Tested in Chrome for Testing 158.
 
 - `mv2-original/` — the original, unchanged
 - `extension/` — the migrated version
